@@ -88,6 +88,7 @@ type                : IDENTIFIER
                     | DEREF CONST type
                     | MULTIPLY type
                     | DEREF type
+                    | QMARK type
 
 generic             : type
                     | literal
@@ -188,11 +189,11 @@ and_chain           : AND inversion and_chain
 inversion           : NOT inversion
                     | comparison
 
-comparison          : bitwise_or cmp_chain
-                    | bitwise_or
+comparison          : nil_coalesce cmp_chain
+                    | nil_coalesce
 
-cmp_chain           : cmp_op bitwise_or cmp_chain
-                    | cmp_op bitwise_or
+cmp_chain           : cmp_op nil_coalesce cmp_chain
+                    | cmp_op nil_coalesce
 
 cmp_op              : EQEQ
                     | NOTEQ
@@ -200,6 +201,9 @@ cmp_op              : EQEQ
                     | GTEQ
                     | LT
                     | GT
+
+nil_coalesce        : nil_coalesce NIL_COALESCE bitwise_or
+                    | bitwise_or
 
 bitwise_or          : bitwise_or BIT_OR bitwise_xor
                     | bitwise_xor
@@ -243,6 +247,7 @@ postfix             : postfix DOT IDENTIFIER
                     | postfix DEREF
                     | postfix INCREMENT
                     | postfix DECREMENT
+                    | postfix NOT
                     | primary
 
 primary             : atom
@@ -281,7 +286,7 @@ literal             : STRING
                     | BOOL
                     | INTEGER
                     | FLOATING_POINT
-                    | NULL
+                    | NIL
 
 comma_values        : expression
                     | expression COMMA comma_values

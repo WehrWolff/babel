@@ -238,6 +238,27 @@ class FloatingPointAST : public BaseAST {
         bool isComptimeAssignable() const override { return true; }
 };
 
+class NilOptAST : public BaseAST {
+    public:
+        NilOptAST() = default;
+        llvm::Value *codegen() override { return codegenComptime(); }
+        llvm::Constant *codegenComptime() override { return nullptr; /* actual value is decided in (implicit) cast */ }
+        BabelType getType() const override { return BabelType::Optional(xyz::indirect(BabelType::Indeterminate())); }
+        bool isComptimeAssignable() const override { return true; }
+        static llvm::Value* genBool(llvm::Value* Val) {
+            if (!Val) { // constant nil, not stored in a variable
+                std::cout << "warning: expression `nil` always evaluates to `FALSE`\n";
+                return Builder->getFalse();
+            }
+            
+            if (Val->getType()->isAggregateType()) {
+                return Builder->CreateExtractValue(Val, {1});
+            } else {
+                return Builder->CreateICmpNE(Val, llvm::ConstantPointerNull::get(Builder->getPtrTy()));
+            }
+        }
+};
+
 class ArrayAST : public BaseAST {
     const std::deque<std::unique_ptr<BaseAST>> Val;
     const size_t Size;
@@ -348,7 +369,15 @@ class UnaryOperatorAST : public BaseAST {
         UnaryOperatorAST(const std::string& Op, std::unique_ptr<BaseAST> Val) : Op(Op), Val(std::move(Val)) {}
         llvm::Value *codegen() override;
         llvm::Constant* codegenComptime() override { assert(isComptimeAssignable()); return llvm::cast<llvm::Constant>(codegen()); }
-        BabelType getType() const override { return Val->getType(); }
+        BabelType getType() const override {
+            if (getOperation(Op, Val->getType()) == OpKind::NotOpt) {
+                return BabelType::Boolean();
+            } else if (getOperation(Op, Val->getType()) == OpKind::ForceUnwrap) {
+                return *Val->getType().getOptional().inner;
+            } else {
+                return Val->getType();
+            }
+        }
         bool isComptimeAssignable() const override { return Val->isComptimeAssignable(); }
         bool isStatementLike() const override { return Op.ends_with("++") || Op.ends_with("--"); }
 };
@@ -561,6 +590,8 @@ BabelType BinaryOperatorAST::getType() const {
             return lTy != BabelType::Boolean() ? lTy : rTy;
         case PowerInt:
             return BabelType::Float64();
+        case NilCoalesce:
+            return rTy;
         case Div: {
             if (isBabelInteger(lTy) && isBabelInteger(rTy))
                 return BabelType::Float64();
@@ -588,8 +619,11 @@ BabelType TaskCallAST::getType() const  {
 }
 
 void StoreOrMemCpy(BaseAST* src, BabelType srcType, llvm::Value* dest, BabelType destType) {
-    if (src->getType().isAggregate()) {
-        llvm::Type* type = resolveLLVMType(src->getType());
+    // we also ensure that the memcpy only happens when nil is not involved
+    // when trying to assign nil, src->codegen() will be nullptr
+    if (src->getType().isAggregate() && src->codegen()) {
+        // use destination type (should be same as source + prevents error for nil)
+        llvm::Type* type = resolveLLVMType(destType);
         uint64_t size = TheModule->getDataLayout().getTypeAllocSize(type);
         llvm::Align align = TheModule->getDataLayout().getABITypeAlign(type);
         if (auto* SRC = dynamic_cast<VariableAST*>(src)) {
@@ -605,7 +639,7 @@ void StoreOrMemCpy(BaseAST* src, BabelType srcType, llvm::Value* dest, BabelType
     } else {
         llvm::Value* srcVal = src->codegen();
         if (canImplicitCast(srcType, destType))
-                srcVal = performImplicitCast(srcVal, srcType, destType);
+            srcVal = performImplicitCast(srcVal, srcType, destType);
 
         Builder->CreateStore(srcVal, dest);
     }
@@ -747,6 +781,19 @@ llvm::Constant *BooleanAST::codegenComptime() {
     return llvm::ConstantInt::get(llvm::Type::getInt1Ty(*TheContext), Val);
 }
 
+llvm::Value* codegenBool(BaseAST* op) {
+    if (op->getType() != BabelType::Boolean() && !op->getType().isOptional())
+        babel_panic("expression must be of boolean or optional type");
+
+    assert(dynamic_cast<BooleanAST*>(op) || dynamic_cast<NilOptAST*>(op) || dynamic_cast<VariableAST*>(op));
+
+    llvm::Value* val = op->codegen();
+    if (op->getType() != BabelType::Boolean())
+        val = NilOptAST::genBool(val);
+
+    return val;
+}
+
 llvm::Value *VariableAST::codegen() {
     if (NamedValues.contains(Name) && NamedValues.at(Name).val != nullptr) {
         if (requiresLValue)
@@ -777,11 +824,11 @@ llvm::Value *shortCircuit(const std::deque<std::unique_ptr<BaseAST>>& ops, bool 
         llvm::BasicBlock *ContinueBB = llvm::BasicBlock::Create(*TheContext, "L", TheFunction, EndBB);
         blocks.push_back(ContinueBB);
 
-        continueCondition ? Builder->CreateCondBr(op->codegen(), ContinueBB, EndBB) : Builder->CreateCondBr(op->codegen(), EndBB, ContinueBB);
+        continueCondition ? Builder->CreateCondBr(codegenBool(op.get()), ContinueBB, EndBB) : Builder->CreateCondBr(codegenBool(op.get()), EndBB, ContinueBB);
         Builder->SetInsertPoint(ContinueBB);
     }
 
-    llvm::Value* lastVal = ops.back()->codegen();
+    llvm::Value* lastVal = codegenBool(ops.back().get());
     Builder->CreateBr(EndBB);
 
     Builder->SetInsertPoint(EndBB);
@@ -796,9 +843,162 @@ llvm::Value *shortCircuit(const std::deque<std::unique_ptr<BaseAST>>& ops, bool 
     return phi;
 }
 
-llvm::Value *cmpHelper(OpKind op, llvm::Value *lhs, llvm::Value *rhs) {
+llvm::Value *cmpHelper(const std::string& op, BabelType lTy, BabelType rTy, llvm::Value *lhs, llvm::Value *rhs);
+
+llvm::Function *getOrCreate_arreq(BabelType type) {
+    assert(type.isArray());
+    std::string name = std::format("babel.arreq.{}.{}", getBabelTypeName(*type.getArray().inner), type.getArray().size->getUniqueInteger().getZExtValue());
+
+    llvm::Function* F = TheModule->getFunction(name);
+    if (F) return F;
+
+    llvm::FunctionType *FT = llvm::FunctionType::get(Builder->getInt1Ty(), {resolveLLVMType(type), resolveLLVMType(type)}, false);
+    F = llvm::Function::Create(FT, llvm::Function::ExternalLinkage, name, TheModule.get());
+
+    llvm::IRBuilder<>::InsertPoint PrevInsertPoint = Builder->saveIP();
+
+    llvm::BasicBlock *BB = llvm::BasicBlock::Create(*TheContext, "entry", F);
+    Builder->SetInsertPoint(BB);
+
+    llvm::IRBuilder<> TmpB(&F->getEntryBlock(), F->getEntryBlock().begin());
+    llvm::AllocaInst *Arr1 = TmpB.CreateAlloca(resolveLLVMType(type));
+    llvm::AllocaInst *Arr2 = TmpB.CreateAlloca(resolveLLVMType(type));
+    llvm::AllocaInst *i = TmpB.CreateAlloca(Builder->getInt64Ty());
+    Builder->CreateStore(F->getArg(0), Arr1);
+    Builder->CreateStore(F->getArg(1), Arr2);
+    Builder->CreateStore(llvm::ConstantInt::get(Builder->getInt64Ty(), 0), i);
+
+    llvm::BasicBlock* FCondBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* FBodyBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* FIncBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* FEndBB = llvm::BasicBlock::Create(*TheContext, "", F);
+
+    llvm::BasicBlock* ThenBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* ContBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    Builder->CreateBr(FCondBB);
+
+    Builder->SetInsertPoint(FCondBB);
+    llvm::Constant* size64 = llvm::ConstantInt::get(Builder->getInt64Ty(), llvm::cast<llvm::ConstantInt>(type.getArray().size)->getValue().sextOrTrunc(64));
+    llvm::Value* lCond = Builder->CreateICmpSLT(Builder->CreateLoad(Builder->getInt64Ty(), i), size64);
+    Builder->CreateCondBr(lCond, FBodyBB, FEndBB);
+
+    Builder->SetInsertPoint(FBodyBB);
+    llvm::Value* elmntPtr1 = Builder->CreateInBoundsGEP(resolveLLVMType(type), Arr1, {llvm::ConstantInt::get(Builder->getInt64Ty(), 0), Builder->CreateLoad(Builder->getInt64Ty(), i)});
+    llvm::Value* elmnt1 = Builder->CreateLoad(resolveLLVMType(*type.getArray().inner), elmntPtr1);
+    llvm::Value* elmntPtr2 = Builder->CreateInBoundsGEP(resolveLLVMType(type), Arr2, {llvm::ConstantInt::get(Builder->getInt64Ty(), 0), Builder->CreateLoad(Builder->getInt64Ty(), i)});
+    llvm::Value* elmnt2 = Builder->CreateLoad(resolveLLVMType(*type.getArray().inner), elmntPtr2);
+    
+    llvm::Value* ne = cmpHelper("!=", *type.getArray().inner, *type.getArray().inner, elmnt1, elmnt2);
+    Builder->CreateCondBr(ne, ThenBB, ContBB);
+
+    Builder->SetInsertPoint(ThenBB);
+    Builder->CreateRet(Builder->getFalse());
+
+    Builder->SetInsertPoint(ContBB);
+    Builder->CreateBr(FIncBB);
+
+    Builder->SetInsertPoint(FIncBB);
+    llvm::Value* inc = Builder->CreateAdd(Builder->CreateLoad(Builder->getInt64Ty(), i), llvm::ConstantInt::get(Builder->getInt64Ty(), 1));
+    Builder->CreateStore(inc, i);
+    Builder->CreateBr(FCondBB);
+
+    Builder->SetInsertPoint(FEndBB);
+    Builder->CreateRet(Builder->getTrue());
+    
+    Builder->restoreIP(PrevInsertPoint);
+    return F;
+}
+
+llvm::Function *getOrCreate_arrcmp(BabelType type) {
+    assert(type.isArray());
+    std::string name = std::format("babel.arrcmp.{}.{}", getBabelTypeName(*type.getArray().inner), type.getArray().size->getUniqueInteger().getZExtValue());
+
+    llvm::Function* F = TheModule->getFunction(name);
+    if (F) return F;
+
+    llvm::FunctionType *FT = llvm::FunctionType::get(Builder->getInt32Ty(), {resolveLLVMType(type), resolveLLVMType(type)}, false);
+    F = llvm::Function::Create(FT, llvm::Function::ExternalLinkage, name, TheModule.get());
+
+    llvm::IRBuilder<>::InsertPoint PrevInsertPoint = Builder->saveIP();
+
+    llvm::BasicBlock *BB = llvm::BasicBlock::Create(*TheContext, "entry", F);
+    Builder->SetInsertPoint(BB);
+
+    llvm::IRBuilder<> TmpB(&F->getEntryBlock(), F->getEntryBlock().begin());
+    llvm::AllocaInst *Arr1 = TmpB.CreateAlloca(resolveLLVMType(type));
+    llvm::AllocaInst *Arr2 = TmpB.CreateAlloca(resolveLLVMType(type));
+    llvm::AllocaInst *i = TmpB.CreateAlloca(Builder->getInt64Ty());
+    Builder->CreateStore(F->getArg(0), Arr1);
+    Builder->CreateStore(F->getArg(1), Arr2);
+    Builder->CreateStore(llvm::ConstantInt::get(Builder->getInt64Ty(), 0), i);
+
+    llvm::BasicBlock* FCondBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* FBodyBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* FIncBB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* FEndBB = llvm::BasicBlock::Create(*TheContext, "", F);
+
+    llvm::BasicBlock* Then1BB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* Cont1BB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* Then2BB = llvm::BasicBlock::Create(*TheContext, "", F);
+    llvm::BasicBlock* Cont2BB = llvm::BasicBlock::Create(*TheContext, "", F);
+    Builder->CreateBr(FCondBB);
+
+    Builder->SetInsertPoint(FCondBB);
+    llvm::Value* lCond = Builder->CreateICmpSLT(Builder->CreateLoad(Builder->getInt64Ty(), i), type.getArray().size);
+    Builder->CreateCondBr(lCond, FBodyBB, FEndBB);
+
+    Builder->SetInsertPoint(FBodyBB);
+    llvm::Value* elmntPtr1 = Builder->CreateInBoundsGEP(resolveLLVMType(type), Arr1, {llvm::ConstantInt::get(Builder->getInt64Ty(), 0), Builder->CreateLoad(Builder->getInt64Ty(), i)});
+    llvm::Value* elmnt1 = Builder->CreateLoad(resolveLLVMType(*type.getArray().inner), elmntPtr1);
+    llvm::Value* elmntPtr2 = Builder->CreateInBoundsGEP(resolveLLVMType(type), Arr2, {llvm::ConstantInt::get(Builder->getInt64Ty(), 0), Builder->CreateLoad(Builder->getInt64Ty(), i)});
+    llvm::Value* elmnt2 = Builder->CreateLoad(resolveLLVMType(*type.getArray().inner), elmntPtr2);
+    
+    llvm::Value* lt = cmpHelper("<", *type.getArray().inner, *type.getArray().inner, elmnt1, elmnt2);
+    Builder->CreateCondBr(lt, Then1BB, Cont1BB);
+
+    Builder->SetInsertPoint(Then1BB);
+    Builder->CreateRet(llvm::ConstantInt::get(Builder->getInt32Ty(), -1));
+
+    Builder->SetInsertPoint(Cont1BB);
+    llvm::Value* elmntPtr3 = Builder->CreateInBoundsGEP(resolveLLVMType(type), Arr1, {llvm::ConstantInt::get(Builder->getInt64Ty(), 0), Builder->CreateLoad(Builder->getInt64Ty(), i)});
+    llvm::Value* elmnt3 = Builder->CreateLoad(resolveLLVMType(*type.getArray().inner), elmntPtr3);
+    llvm::Value* elmntPtr4 = Builder->CreateInBoundsGEP(resolveLLVMType(type), Arr2, {llvm::ConstantInt::get(Builder->getInt64Ty(), 0), Builder->CreateLoad(Builder->getInt64Ty(), i)});
+    llvm::Value* elmnt4 = Builder->CreateLoad(resolveLLVMType(*type.getArray().inner), elmntPtr4);
+
+    llvm::Value* gt = cmpHelper(">", *type.getArray().inner, *type.getArray().inner, elmnt3, elmnt4);
+    Builder->CreateCondBr(gt, Then2BB, Cont2BB);
+
+    Builder->SetInsertPoint(Then2BB);
+    Builder->CreateRet(llvm::ConstantInt::get(Builder->getInt32Ty(), 1));
+
+    Builder->SetInsertPoint(Cont2BB);
+    Builder->CreateBr(FIncBB);
+
+    Builder->SetInsertPoint(FIncBB);
+    llvm::Value* inc = Builder->CreateAdd(Builder->CreateLoad(Builder->getInt64Ty(), i), llvm::ConstantInt::get(Builder->getInt64Ty(), 1));
+    Builder->CreateStore(inc, i);
+    Builder->CreateBr(FCondBB);
+
+    Builder->SetInsertPoint(FEndBB);
+    Builder->CreateRet(llvm::ConstantInt::get(Builder->getInt32Ty(), 0));
+    
+    Builder->restoreIP(PrevInsertPoint);
+    return F;
+}
+
+llvm::Value *cmpHelper(const std::string& op, BabelType lTy, BabelType rTy, llvm::Value *lhs, llvm::Value *rhs) {
+    if (canImplicitCast(lTy, rTy)) {
+        lhs = performImplicitCast(lhs, lTy, rTy);
+        lTy = rTy;
+    } else if (canImplicitCast(rTy, lTy)) {
+        rhs = performImplicitCast(rhs, rTy, lTy);
+        rTy = lTy;
+    } else {
+        babel_panic("Types don't match for binary operator; implicit cast failed or is not allowed");
+    }
+
     using enum OpKind;
-    switch (op) {
+    switch (getOperation(op, lTy, rTy)) {
         case EqInt:
             return Builder->CreateICmpEQ(lhs, rhs, "eqtmp");
         case EqFloat:
@@ -823,6 +1023,100 @@ llvm::Value *cmpHelper(OpKind op, llvm::Value *lhs, llvm::Value *rhs) {
             return Builder->CreateICmpSGE(lhs, rhs, "getmp");
         case GeFloat:
             return Builder->CreateFCmpOGE(lhs, rhs, "getmp");
+        case EqAggr: {
+            if (lTy.isOptional() && rTy.isOptional()) {
+                if ((*lTy.getOptional().inner) == BabelType::Indeterminate() && (*rTy.getOptional().inner) == BabelType::Indeterminate()) {
+                    std::cout << "warning: expression `nil == nil` always evaluates to `TRUE`\n";
+                    return Builder->getTrue();
+                } else {
+                    if (lTy.getOptional().inner->isPointer() && rTy.getOptional().inner->isPointer())
+                        return Builder->CreateICmpEQ(lhs, rhs, "eqtmp");
+
+                    llvm::Value* hasValL = Builder->CreateExtractValue(lhs, {1});
+                    llvm::Value* hasValR = Builder->CreateExtractValue(rhs, {1});
+                    llvm::Value* cond = Builder->CreateICmpEQ(hasValL, hasValR);
+
+                    llvm::Function* TheFunction = Builder->GetInsertBlock()->getParent();
+                    llvm::BasicBlock* BB0 = Builder->GetInsertBlock();
+                    llvm::BasicBlock* BB1 = llvm::BasicBlock::Create(*TheContext, "", TheFunction);
+                    llvm::BasicBlock* BB2 = llvm::BasicBlock::Create(*TheContext, "", TheFunction);
+                    llvm::BasicBlock* BB3 = llvm::BasicBlock::Create(*TheContext, "", TheFunction);
+                    llvm::BasicBlock* BB4 = llvm::BasicBlock::Create(*TheContext, "", TheFunction);
+
+                    Builder->CreateCondBr(cond, BB1, BB4);
+
+                    Builder->SetInsertPoint(BB1);
+                    llvm::Value* v = Builder->CreateExtractValue(lhs, {1});
+                    Builder->CreateCondBr(v, BB2, BB3);
+
+                    Builder->SetInsertPoint(BB2);
+                    llvm::Value* valL = Builder->CreateExtractValue(lhs, {0});
+                    llvm::Value* valR = Builder->CreateExtractValue(rhs, {0});
+                    BabelType optInner = *lTy.getOptional().inner;
+                    llvm::Value* cond2 = cmpHelper("==", optInner, optInner, valL, valR);
+                    Builder->CreateBr(BB3);
+
+                    Builder->SetInsertPoint(BB3);
+                    llvm::PHINode* phi = Builder->CreatePHI(Builder->getInt1Ty(), 2);
+                    phi->addIncoming(Builder->getTrue(), BB1);
+                    phi->addIncoming(cond2, BB2);
+                    Builder->CreateBr(BB4);
+
+                    Builder->SetInsertPoint(BB4);
+                    llvm::PHINode* phi2 = Builder->CreatePHI(Builder->getInt1Ty(), 2);
+                    phi2->addIncoming(Builder->getFalse(), BB0);
+                    phi2->addIncoming(phi, BB3);
+                    return phi2;
+                }
+            } else if (lTy == BabelType::CString() && rTy == BabelType::CString()) {
+                llvm::Function* F = TheModule->getFunction("strcmp");
+
+                if (!F) {
+                    llvm::FunctionType *FT = llvm::FunctionType::get(Builder->getInt32Ty(), {Builder->getPtrTy(), Builder->getPtrTy()}, false);
+                    F = llvm::Function::Create(FT, llvm::Function::ExternalLinkage, "strcmp", TheModule.get());
+                }
+
+                return Builder->CreateICmpEQ(Builder->CreateCall(F, {lhs, rhs}), llvm::ConstantInt::get(Builder->getInt32Ty(), 0));
+            } else {
+                if (resolveLLVMType(*lTy.getArray().inner)->isIntegerTy()) {
+                    llvm::Function* F = TheModule->getFunction("memcmp");
+
+                    if (!F) {
+                        llvm::FunctionType *FT = llvm::FunctionType::get(Builder->getInt32Ty(), {Builder->getPtrTy(), Builder->getPtrTy(), Builder->getInt64Ty()}, false);
+                        F = llvm::Function::Create(FT, llvm::Function::ExternalLinkage, "memcmp", TheModule.get());
+                    }
+
+                    const llvm::DataLayout& DL = TheModule->getDataLayout();
+                    uint64_t elementSize = DL.getTypeAllocSize(resolveLLVMType(*lTy.getArray().inner));                    
+                    uint64_t numBytes = lTy.getArray().size->getUniqueInteger().getZExtValue() * elementSize;
+
+                    return Builder->CreateICmpEQ(Builder->CreateCall(F, {lhs, rhs, llvm::ConstantInt::get(Builder->getInt64Ty(), numBytes)}), llvm::ConstantInt::get(Builder->getInt32Ty(), 0));
+                } else {
+                    std::string name = std::format("babel.arreq.{}.{}", getBabelTypeName(*lTy.getArray().inner), lTy.getArray().size->getUniqueInteger().getZExtValue());
+                    llvm::Function* F = TheModule->getFunction(name);
+                    if (!F) F = getOrCreate_arreq(lTy);
+
+                    if (lhs->getType()->isPointerTy())
+                        lhs = Builder->CreateLoad(resolveLLVMType(lTy), lhs);
+                    
+                    if (rhs->getType()->isPointerTy())
+                        rhs = Builder->CreateLoad(resolveLLVMType(rTy), rhs);
+
+                    return Builder->CreateCall(F, {lhs, rhs});
+                }
+            }
+        }
+        case NeAggr: {
+            if (lTy.isOptional() && rTy.isOptional()
+                && (*lTy.getOptional().inner) == BabelType::Indeterminate()
+                && (*rTy.getOptional().inner) == BabelType::Indeterminate()
+            ) {
+                std::cout << "warning: expression `nil != nil` always evaluates to `FALSE`\n";
+                return Builder->getFalse();
+            } else {
+                return Builder->CreateNot(cmpHelper("==", lTy, rTy, lhs, rhs));
+            }
+        }
         
         default:
             babel_unreachable();
@@ -841,7 +1135,7 @@ llvm::Value *ComparisonChainAST::codegen() {
     assert(std::ranges::all_of(Operators, [](const std::string& op){ return op == "<" || op == ">" || op == "<=" || op == ">=" || op == "==" || op == "!="; }));
 
     if (Operands.size() == 2)
-        return cmpHelper(getOperation(Operators.front(), Operands[0]->getType(), Operands[1]->getType()), Operands[0]->codegen(), Operands[1]->codegen());
+        return cmpHelper(Operators.front(), Operands[0]->getType(), Operands[1]->getType(), Operands[0]->codegen(), Operands[1]->codegen());
 
     llvm::Function *TheFunction = Builder->GetInsertBlock()->getParent();
     llvm::BasicBlock *EndBB = llvm::BasicBlock::Create(*TheContext, "L", TheFunction);
@@ -856,14 +1150,14 @@ llvm::Value *ComparisonChainAST::codegen() {
         llvm::Value* right = op->codegen();
         BabelType rTy = op->getType();
 
-        Builder->CreateCondBr(cmpHelper(getOperation(o, lTy, rTy), left, right), ContinueBB, EndBB);
+        Builder->CreateCondBr(cmpHelper(o, lTy, rTy, left, right), ContinueBB, EndBB);
         Builder->SetInsertPoint(ContinueBB);
 
         left = right;
         lTy = rTy;
     }
 
-    llvm::Value* lastVal = cmpHelper(getOperation(Operators.back(), lTy, Operands.back()->getType()), left, Operands.back()->codegen());
+    llvm::Value* lastVal = cmpHelper(Operators.back(), lTy, Operands.back()->getType(), left, Operands.back()->codegen());
     Builder->CreateBr(EndBB);
 
     Builder->SetInsertPoint(EndBB);
@@ -1081,6 +1375,24 @@ llvm::Value *BinaryOperatorAST::codegen() {
             return Builder->CreateXor(left, right, "xortmp");
         case BitOr:
             return Builder->CreateOr(left, right, "ortmp");
+        case NilCoalesce: {
+            llvm::Function* TheFunction = Builder->GetInsertBlock()->getParent();
+            llvm::BasicBlock* EntryBB = Builder->GetInsertBlock();
+            llvm::BasicBlock* UnwrapBB = llvm::BasicBlock::Create(*TheContext, "", TheFunction);
+            llvm::BasicBlock* MergeBB = llvm::BasicBlock::Create(*TheContext, "", TheFunction);
+
+            Builder->CreateCondBr(NilOptAST::genBool(left), UnwrapBB, MergeBB);
+            Builder->SetInsertPoint(UnwrapBB);
+
+            llvm::Value* unwrap = !lTy.getOptional().inner->isPointer() ? Builder->CreateExtractValue(left, {0}, "unwrap") : left;
+            Builder->CreateBr(MergeBB);
+
+            Builder->SetInsertPoint(MergeBB);
+            llvm::PHINode* phi = Builder->CreatePHI(resolveLLVMType(rTy), 2);
+            phi->addIncoming(unwrap, UnwrapBB);
+            phi->addIncoming(right, EntryBB);
+            return phi;
+        }
         
         default:
             babel_panic("Invalid binary operator %s(%s, %s)", Op.c_str(), getBabelTypeName(lTy).c_str(), getBabelTypeName(rTy).c_str());
@@ -1090,7 +1402,7 @@ llvm::Value *BinaryOperatorAST::codegen() {
 llvm::Value *UnaryOperatorAST::codegen() {
     llvm::Value *operand = Val->codegen();
     BabelType ty = Val->getType();
-    if (!operand) return nullptr;
+    if (!operand && ty.isOptional() && *ty.getOptional().inner == BabelType::Indeterminate()) return nullptr;
 
     using enum OpKind;
     switch (getOperation(Op, ty)) {
@@ -1102,23 +1414,38 @@ llvm::Value *UnaryOperatorAST::codegen() {
             return Builder->CreateFNeg(operand, "negtmp");
         case Id:
             return operand; // unary plus is the identity operation (i.e. a no-op)
+        case NotOpt: {
+            llvm::Value* hasValue = NilOptAST::genBool(operand);
+            return Builder->CreateNot(hasValue);
+        }
+        case ForceUnwrap: {
+            if (*ty.getOptional().inner == BabelType::Indeterminate())
+                babel_panic("`nil` literal cannot be force unwrapped");
+            
+            // in the future call panic if hasValue is false
+            if (ty.getOptional().inner->isPointer()) {
+                return operand;
+            } else {
+                return Builder->CreateExtractValue(operand, {0}, "unwrap");
+            }
+        }
         case PreInc: {
-            llvm::Value* inc = Builder->CreateAdd(operand, llvm::ConstantInt::get(llvm::Type::getInt32Ty(*TheContext), 1), "inc");
+            llvm::Value* inc = Builder->CreateAdd(operand, llvm::ConstantInt::get(resolveLLVMType(ty), 1), "inc");
             Builder->CreateStore(inc, Val->requireLValue());
             return inc;
         }
         case PreDec: {
-            llvm::Value* dec = Builder->CreateSub(operand, llvm::ConstantInt::get(llvm::Type::getInt32Ty(*TheContext), 1), "dec");
+            llvm::Value* dec = Builder->CreateSub(operand, llvm::ConstantInt::get(resolveLLVMType(ty), 1), "dec");
             Builder->CreateStore(dec, Val->requireLValue());
             return dec;
         }
         case PostInc: {
-            llvm::Value* inc = Builder->CreateAdd(operand, llvm::ConstantInt::get(llvm::Type::getInt32Ty(*TheContext), 1), "inc");
+            llvm::Value* inc = Builder->CreateAdd(operand, llvm::ConstantInt::get(resolveLLVMType(ty), 1), "inc");
             Builder->CreateStore(inc, Val->requireLValue());
             return operand;
         }
         case PostDec: {
-            llvm::Value* dec = Builder->CreateSub(operand, llvm::ConstantInt::get(llvm::Type::getInt32Ty(*TheContext), 1), "dec");
+            llvm::Value* dec = Builder->CreateSub(operand, llvm::ConstantInt::get(resolveLLVMType(ty), 1), "dec");
             Builder->CreateStore(dec, Val->requireLValue());
             return operand;
         }
@@ -1291,12 +1618,9 @@ llvm::Value *BlockAST::codegen() {
 }
 
 llvm::Value *IfStmtAST::codegen() {
-    llvm::Value* CondV = Cond->codegen();
+    llvm::Value* CondV = codegenBool(Cond.get());
     if (!CondV)
         return nullptr;
-
-    if (!CondV->getType()->isIntegerTy(1))
-        babel_panic("Condition of if statement does not meet requirement: Boolean Type");
 
     if (!Builder->GetInsertBlock())
         babel_panic("InsertBlock is nullptr (global level)");
@@ -1319,7 +1643,9 @@ llvm::Value *IfStmtAST::codegen() {
     Then->codegen();
 
     // TODO: update to hasTerminator in llvm 22
-    if (!ThenBB->getTerminator()) {
+    // if (!ThenBB->getTerminator()) {
+    // use the current insert block, in case then codegen had to create its own basic blocks
+    if (!Builder->GetInsertBlock()->getTerminator()) {
         requiresMerge = true;
         Builder->CreateBr(MergeBB);
     }
@@ -1329,7 +1655,9 @@ llvm::Value *IfStmtAST::codegen() {
         TheFunction->insert(TheFunction->end(), ElseBB);
         Builder->SetInsertPoint(ElseBB);
         Else->codegen();
-        if (!ElseBB->getTerminator()) {
+        // if (!ElseBB->getTerminator()) {
+        // use the current insert block, in case else codegen had to create its own basic blocks
+        if (!Builder->GetInsertBlock()->getTerminator()) {
             requiresMerge = true;
             Builder->CreateBr(MergeBB);
         }
@@ -1351,9 +1679,9 @@ llvm::Value *IfStmtAST::codegen() {
 
 llvm::Value *WhileLoopAST::codegen() {
     llvm::Function *TheFunction = Builder->GetInsertBlock()->getParent();
-    llvm::BasicBlock *CondBB = llvm::BasicBlock::Create(*TheContext, "for.cond", TheFunction);
-    llvm::BasicBlock *BodyBB = llvm::BasicBlock::Create(*TheContext, "for.body");
-    llvm::BasicBlock *EndBB = llvm::BasicBlock::Create(*TheContext, "for.end");
+    llvm::BasicBlock *CondBB = llvm::BasicBlock::Create(*TheContext, "while.cond", TheFunction);
+    llvm::BasicBlock *BodyBB = llvm::BasicBlock::Create(*TheContext, "while.body");
+    llvm::BasicBlock *EndBB = llvm::BasicBlock::Create(*TheContext, "while.end");
 
     LoopInfo previous = LoopTable.at(".active");
     LoopTable[".active"] = {CondBB, EndBB};
@@ -1368,11 +1696,7 @@ llvm::Value *WhileLoopAST::codegen() {
     Builder->CreateBr(CondBB);
     Builder->SetInsertPoint(CondBB);
 
-    llvm::Value* CondV = Cond->codegen();
-
-    if (!CondV->getType()->isIntegerTy(1))
-        babel_panic("loop condition doesn't meet requirement: Boolean Type");
-
+    llvm::Value* CondV = codegenBool(Cond.get());
     Builder->CreateCondBr(CondV, BodyBB, EndBB);
 
     TheFunction->insert(TheFunction->end(), BodyBB);
@@ -1411,11 +1735,7 @@ llvm::Value *ForLoopAST::codegen() {
     Builder->CreateBr(CondBB);
     Builder->SetInsertPoint(CondBB);
 
-    llvm::Value* CondV = Cond->codegen();
-
-    if (!CondV->getType()->isIntegerTy(1))
-        babel_panic("loop condition doesn't meet requirement: Boolean Type");
-
+    llvm::Value* CondV = codegenBool(Cond.get());
     Builder->CreateCondBr(CondV, BodyBB, EndBB);
 
     TheFunction->insert(TheFunction->end(), BodyBB);
@@ -1720,7 +2040,7 @@ llvm::Value *MacroCallAST::codegen() {
         auto srcType = srcVal->getType();
 
         if (destType.getBasic() <= srcType.getBasic())
-            babel_panic("destination of truncating cast must be greater than its source");
+            babel_panic("destination of extending cast must be greater than its source");
         
         if (isBabelInteger(srcType) && isBabelInteger(destType)) {
             // in the future also support to unsigned

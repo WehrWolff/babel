@@ -98,10 +98,9 @@ Symbol getBabelType(std::stack<std::variant<TreeNode, std::unique_ptr<BaseAST>, 
             return BabelType::Pointer(xyz::indirect(type), false);
         }
 
-        if (std::get<TreeNode>(stack.top()).name == "") {
+        if (std::get<TreeNode>(stack.top()).name == "QMARK") {
             stack.pop();
-            // question mark (optional type) in the future
-            babel_stub();
+            return BabelType::Optional(xyz::indirect(type));
         }
         
         babel_unreachable();
@@ -162,13 +161,15 @@ void buildNode(std::stack<std::variant<TreeNode, std::unique_ptr<BaseAST>, Symbo
             babel_stub();
         } else if (atom.name == "CHAR") {
             node = std::make_unique<CharacterAST>(atom.data.value().at(1));
+        } else if (atom.name == "NIL") {
+            node = std::make_unique<NilOptAST>();
         }
 
         //std::get<std::unique_ptr<BaseAST>>(node)->codegen()->print(llvm::errs());
         //fprintf(stderr, "\n");
     } else if (type == "type") {
         node = getBabelType(nodeStack, removeCount);
-    } else if (type == "sum" || type == "term" || type == "exponentiation" || type == "shift_expression" || type == "bitwise_and" || type == "bitwise_or" || type == "bitwise_xor") {
+    } else if (type == "sum" || type == "term" || type == "exponentiation" || type == "shift_expression" || type == "bitwise_and" || type == "bitwise_or" || type == "bitwise_xor" || type == "nil_coalesce") {
         std::unique_ptr<BaseAST> rhs = std::move(std::get<std::unique_ptr<BaseAST>>(nodeStack.top())); nodeStack.pop();
         TreeNode op = std::get<TreeNode>(nodeStack.top()); nodeStack.pop();
         std::unique_ptr<BaseAST> lhs = std::move(std::get<std::unique_ptr<BaseAST>>(nodeStack.top())); nodeStack.pop();

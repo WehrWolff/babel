@@ -343,8 +343,10 @@ enum class OpKind {
     LShr,
     EqInt,
     EqFloat,
+    EqAggr,
     NeInt, 
     NeFloat,
+    NeAggr,
     LtInt,
     LtFloat,
     LeInt,
@@ -355,7 +357,9 @@ enum class OpKind {
     GeFloat,
     LogicalAnd,
     LogicalOr,
+    NilCoalesce,
     Not,
+    NotOpt,
     Neg,
     FNeg,
     Id,
@@ -366,127 +370,139 @@ enum class OpKind {
     PrePtrInc,
     PostPtrInc,
     PrePtrDec,
-    PostPtrDec
+    PostPtrDec,
+    ForceUnwrap
 };
 
 OpKind getOperation(std::string_view op, const BabelType& left, const BabelType& right) {
+    using enum OpKind;
+    
     bool isFloatCompatible = (isBabelFloat(left) && isBabelFloat(right)) || (isBabelFloat(left) && isBabelInteger(right)) || (isBabelInteger(left) && isBabelFloat(right));
     bool isPointerArithmetic = (left.isPointer() && isBabelInteger(right)) || (isBabelInteger(left) && right.isPointer());
     bool comparesLikeInt = (left == BabelType::Character() && right == BabelType::Character()) || (left == BabelType::Boolean() && right == BabelType::Boolean());
+    bool optionalPointer = left.isOptional() && right.isOptional() && (*left.getOptional().inner).isPointer() && (*right.getOptional().inner).isPointer();
+    // TODO: optional of indeterminate type (nil) is also fine
 
     if (op == "+") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::AddInt;
+            return AddInt;
         
         if (isFloatCompatible)
-            return OpKind::AddFloat;
+            return AddFloat;
         
         if (isPointerArithmetic)
-            return OpKind::AddPtr;
+            return AddPtr;
     } else if (op == "-") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::SubInt;
+            return SubInt;
         
         if (isFloatCompatible)
-            return OpKind::SubFloat;
+            return SubFloat;
 
         if (isPointerArithmetic)
-            return OpKind::SubPtr;
+            return SubPtr;
         
         if (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer()))
-            return OpKind::PtrDiff;
+            return PtrDiff;
     } else if (op == "*") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::MulInt;
+            return MulInt;
         
         if (isFloatCompatible)
-            return OpKind::MulFloat;
+            return MulFloat;
 
         if ((left == BabelType::Boolean()) != (right == BabelType::Boolean()) && (isBabelFloat(left) != isBabelFloat(right)))
-            return OpKind::MulBool;
+            return MulBool;
     } else if (op == "/") {
         if ((isBabelInteger(left) && isBabelInteger(right)) || isFloatCompatible)
-            return OpKind::Div;
+            return Div;
     } else if (op == "//") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::IDiv;
+            return IDiv;
     } else if (op == "%") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::RemInt;
+            return RemInt;
         
         if (isFloatCompatible)
-            return OpKind::RemFloat;
+            return RemFloat;
     } else if (op == "<<") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::Shl;
+            return Shl;
     } else if (op == ">>") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::Shr;
+            return Shr;
     } else if (op == ">>>") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::LShr;
+            return LShr;
     } else if (op == "|") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::BitOr;
+            return BitOr;
     } else if (op == "&") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::BitAnd;
+            return BitAnd;
     } else if (op == "><") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::BitXor;
+            return BitXor;
     } else if (op == "^") {
         if (isBabelInteger(left) && isBabelInteger(right))
-            return OpKind::PowerInt;
+            return PowerInt;
         
         if (isBabelFloat(left) && isBabelInteger(right))
-            return OpKind::PowerFloatInt;
+            return PowerFloatInt;
         
         if (isFloatCompatible)
-            return OpKind::PowerFloat;
+            return PowerFloat;
     } else if (op == "==") {
-        if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt)
-            return OpKind::EqInt;
+        if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt || optionalPointer)
+            return EqInt;
         
         if (isFloatCompatible)
-            return OpKind::EqFloat;
+            return EqFloat;
+        
+        if ((left.isOptional() && right.isOptional()) || (left.isArray() && right.isArray()) || (left == BabelType::CString() && right == BabelType::CString()))
+            return EqAggr;
     } else if (op == "!=") {
-        if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt)
-            return OpKind::NeInt;
+        if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt || optionalPointer)
+            return NeInt;
         
         if (isFloatCompatible)
-            return OpKind::NeFloat;
+            return NeFloat;
+        
+        if ((left.isOptional() && right.isOptional()) || (left.isArray() && right.isArray()) || (left == BabelType::CString() && right == BabelType::CString()))
+            return NeAggr;
     } else if (op == "<") {
         if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt)
-            return OpKind::LtInt;
+            return LtInt;
         
         if (isFloatCompatible)
-            return OpKind::LtFloat;
+            return LtFloat;
     } else if (op == "<=") {
         if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt)
-            return OpKind::LeInt;
+            return LeInt;
         
         if (isFloatCompatible)
-            return OpKind::LeFloat;
+            return LeFloat;
     } else if (op == ">") {
         if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt)
-            return OpKind::GtInt;
+            return GtInt;
         
         if (isFloatCompatible)
-            return OpKind::GtFloat;
+            return GtFloat;
     } else if (op == ">=") {
         if ((isBabelInteger(left) && isBabelInteger(right)) || (left.isPointer() && right.isPointer() && areComparablePointers(left.getPointer(), right.getPointer())) || comparesLikeInt)
-            return OpKind::GeInt;
+            return GeInt;
         
         if (isFloatCompatible)
-            return OpKind::GeFloat;
+            return GeFloat;
     } else if (op == "&&") {
-        // in the future an optional type is fine as well
-        if (left == BabelType::Boolean() && right == BabelType::Boolean())
-            return OpKind::LogicalAnd;
+        if ((left == BabelType::Boolean()) != (right == BabelType::Boolean()) && (left.isOptional() != right.isOptional()))
+            return LogicalAnd;
     } else if (op == "||") {
-        // in the future an optional type is fine as well
-        if (left == BabelType::Boolean() && right == BabelType::Boolean())
-            return OpKind::LogicalOr;
+        if ((left == BabelType::Boolean()) != (right == BabelType::Boolean()) && (left.isOptional() != right.isOptional()))
+            return LogicalOr;
+    } else if (op == "??") {
+        if (left.isOptional() && *left.getOptional().inner == right)
+            return NilCoalesce;
     } else {
         babel_panic("Invalid binary operator %s", op.data());
     }
@@ -494,48 +510,55 @@ OpKind getOperation(std::string_view op, const BabelType& left, const BabelType&
     babel_panic("Invalid types (%s and %s) to binary operator %s", getBabelTypeName(left).c_str(), getBabelTypeName(right).c_str(), op.data());
 }
 
-OpKind getOperation(std::string_view op, BabelType ty) {
+OpKind getOperation(std::string_view op, const BabelType& ty) {
+    using enum OpKind;
+    
     if (op == "!") {
-        // in the future an optional type is fine as well
         if (ty == BabelType::Boolean())
-            return OpKind::Not;
+            return Not;
+        
+        if (ty.isOptional())
+            return NotOpt;
     } else if (op == "~") {
         // same instruction as above
         if (isBabelInteger(ty))
-            return OpKind::Not;
+            return Not;
     } else if (op == "-") {
         if (isBabelInteger(ty))
-            return OpKind::Neg;
+            return Neg;
 
         if (isBabelFloat(ty))
-            return OpKind::FNeg;
+            return FNeg;
     } else if (op == "+") {
         if (isBabelInteger(ty) || isBabelFloat(ty))
-            return OpKind::Id;
+            return Id;
     } else if (op == "pre++") {
-        if (isBabelInteger(ty))
-            return OpKind::PreInc;
+        if (isBabelInteger(ty) || ty == BabelType::Character())
+            return PreInc;
         
         if (ty.isPointer())
-            return OpKind::PrePtrInc;
+            return PrePtrInc;
     } else if (op == "pre--") {
-        if (isBabelInteger(ty))
-            return OpKind::PreDec;
+        if (isBabelInteger(ty) || ty == BabelType::Character())
+            return PreDec;
         
         if (ty.isPointer())
-            return OpKind::PrePtrDec;
+            return PrePtrDec;
     } else if (op == "post++") {
-        if (isBabelInteger(ty))
-            return OpKind::PostInc;
+        if (isBabelInteger(ty) || ty == BabelType::Character())
+            return PostInc;
         
         if (ty.isPointer())
-            return OpKind::PostPtrInc;
+            return PostPtrInc;
     } else if (op == "post--") {
-        if (isBabelInteger(ty))
-            return OpKind::PostDec;
+        if (isBabelInteger(ty) || ty == BabelType::Character())
+            return PostDec;
         
         if (ty.isPointer())
-            return OpKind::PostPtrDec;
+            return PostPtrDec;
+    } else if (op == "post!") {
+        if (ty.isOptional())
+            return ForceUnwrap;
     } else {
         babel_panic("Invalid unary operator %s", op.data());
     }

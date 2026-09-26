@@ -25,7 +25,8 @@ enum class BasicType {
     Boolean,
     Character,
     CString,
-    Void
+    Void,
+    Indeterminate // for types the compiler can't infer, e.g. nil
 };
 
 struct BabelType;
@@ -50,8 +51,14 @@ struct PointerType {
     bool operator==(const PointerType& that) const;
 };
 
+struct OptionalType {
+    xyz::indirect<BabelType> inner;
+
+    bool operator==(const OptionalType& that) const;
+};
+
 struct BabelType {
-    std::variant<BasicType, AggregateType, PointerType> type;
+    std::variant<BasicType, AggregateType, PointerType, OptionalType> type;
 
     static BabelType Int() { return BabelType{BasicType::Int32}; }
     static BabelType Int8() { return BabelType{BasicType::Int8}; }
@@ -70,17 +77,27 @@ struct BabelType {
     static BabelType Character() { return BabelType{BasicType::Character}; }
     static BabelType CString() { return BabelType{BasicType::CString}; }
     static BabelType Void() { return BabelType{BasicType::Void}; }
+    static BabelType Indeterminate() { return BabelType{BasicType::Indeterminate}; }
     static BabelType Aggregate(const std::string name, std::deque<std::variant<xyz::indirect<BabelType>, std::tuple<llvm::Constant*, xyz::indirect<BabelType>>>> templates) { return BabelType{AggregateType{name, templates}}; }
     // static BabelType Array(const xyz::indirect<BabelType> inner, size_t size) { return BabelType{ArrayType{inner, size}}; }
     static BabelType Pointer(const xyz::indirect<BabelType> to, const bool pointsToConst) { return BabelType{PointerType{to, pointsToConst}}; }
+    static BabelType Optional(const xyz::indirect<BabelType> inner) { return BabelType{OptionalType{inner}}; }
 
     bool isBasic() const { return std::holds_alternative<BasicType>(type); }
-    bool isAggregate() const { return std::holds_alternative<AggregateType>(type); }
+    bool isClass() const { return std::holds_alternative<AggregateType>(type); }
     bool isPointer() const { return std::holds_alternative<PointerType>(type); }
+    bool isOptional() const { return std::holds_alternative<OptionalType>(type); }
+
+    // aggregate in the llvm sense, for example an optional (to a non-pointer) is stored as an aggregate
+    bool isAggregate() const {
+        return std::holds_alternative<AggregateType>(type)
+            || (isOptional() && !(*getOptional().inner).isPointer()) ;
+    }
     
     BasicType getBasic() const { return std::get<BasicType>(type); }
     AggregateType getAggregate() const { return std::get<AggregateType>(type); }
     PointerType getPointer() const { return std::get<PointerType>(type); }
+    OptionalType getOptional() const { return std::get<OptionalType>(type); }
     
     // not directly a type itself, but a helper for easier access, since it's so common
     bool isArray() const { return std::holds_alternative<AggregateType>(type) && std::get<AggregateType>(type).name == "Array"; }
@@ -114,6 +131,11 @@ bool ArrayType::operator==(const ArrayType& that) const {
 bool PointerType::operator==(const PointerType& that) const {
     return *to == *that.to && pointsToConst == that.pointsToConst;
 }
+
+bool OptionalType::operator==(const OptionalType& that) const {
+    return *inner == *that.inner;
+}
+
 template <>
 struct std::hash<ArrayType> {
     size_t operator()(const ArrayType& a) const {
@@ -140,6 +162,15 @@ struct std::hash<PointerType> {
         size_t seed = 0;
         boost::hash_combine(seed, *p.to);
         boost::hash_combine(seed, p.pointsToConst);
+        return seed;
+    }
+};
+
+template <>
+struct std::hash<OptionalType> {
+    size_t operator()(const OptionalType& t) const {
+        size_t seed = 0;
+        boost::hash_combine(seed, *t.inner);
         return seed;
     }
 };
@@ -187,6 +218,12 @@ inline std::size_t hash_value(const PointerType& p) {
     return seed;
 }
 
+inline std::size_t hash_value(const OptionalType& t) {
+    std::size_t seed = 0;
+    boost::hash_combine(seed, *t.inner);
+    return seed;
+}
+
 inline std::size_t hash_value(const BabelType& t) {
     return boost::hash_value(t.type); // variant hash
 }
@@ -231,16 +268,27 @@ llvm::Type *resolveLLVMType(BabelType type) {
             case Void:
                 return llvm::Type::getVoidTy(*TheContext);
 
+            case Indeterminate:
+                babel_panic("type cannot be auto-deduced, a type annotation is needed");
+
             default:
-                babel_panic("Unknow type");
+                babel_panic("Unknown type");
         }
     } else if (type.isArray()) {
         // size has to be std::unique_ptr<BaseAST>, and then we need to do: type.getArray().size->codegenComptime()->getUniqueInteger().getZExtValue()
         return llvm::ArrayType::get(resolveLLVMType(*type.getArray().inner), type.getArray().size->getUniqueInteger().getZExtValue());
+    } else if (type.isPointer()) {
+        // return llvm::PointerType::getUnqual(resolveLLVMType(*type.getPointer().to));
+        return llvm::PointerType::getUnqual(*TheContext);
+    } else if (type.isOptional()) {
+        if ((*type.getOptional().inner).isPointer()) {
+            return llvm::PointerType::getUnqual(*TheContext);
+        } else {
+            return llvm::StructType::get(*TheContext, {resolveLLVMType(*type.getOptional().inner), llvm::Type::getInt1Ty(*TheContext)});
+        }
     }
 
-    // return llvm::PointerType::getUnqual(resolveLLVMType(*type.getPointer().to));
-    return llvm::PointerType::getUnqual(*TheContext);
+    babel_unreachable();
 }
 
 std::string getBabelTypeName(BabelType type) {
@@ -271,6 +319,8 @@ std::string getBabelTypeName(BabelType type) {
         return std::format("Array<{}, {}>", getBabelTypeName(*type.getArray().inner), type.getArray().size->getUniqueInteger().getZExtValue());
     } else if (type.isPointer()) {
         return "*" + std::string(type.getPointer().pointsToConst ? "const " : "") + getBabelTypeName(*type.getPointer().to);
+    } else if (type.isOptional()) {
+        return "?" + getBabelTypeName(*type.getOptional().inner);
     }
 
     babel_unreachable();
@@ -342,6 +392,10 @@ bool canImplicitCast(BabelType from, BabelType to) {
         }
     }
 
+    if (to.isOptional()) {
+        return *to.getOptional().inner == from || (from.isOptional() && *from.getOptional().inner == BabelType::Indeterminate());
+    }
+
     std::unordered_map<BabelType, std::vector<BabelType>> ImplicitCastTable = {
         {BabelType::Int8(), {BabelType::Int16(), BabelType::Int32(), BabelType::Int64(), BabelType::Int128(), BabelType::Float16(), BabelType::Float32(), BabelType::Float64(), BabelType::Float128()}},
         {BabelType::Int16(), {BabelType::Int32(), BabelType::Int64(), BabelType::Int128(), BabelType::Float16(), BabelType::Float32(), BabelType::Float64(), BabelType::Float128()}},
@@ -363,6 +417,26 @@ llvm::Value *performImplicitCast(llvm::Value *val, BabelType from, BabelType to)
 
     if (from.isPointer() && to.isPointer())
         return val;
+
+    if (to.isOptional() && *to.getOptional().inner == from) {
+        if ((*to.getOptional().inner).isPointer()) {
+            return val;
+        } else {
+            llvm::Type* type = resolveLLVMType(*to.getOptional().inner);
+            llvm::StructType* stype = llvm::StructType::get(*TheContext, {type, llvm::Type::getInt1Ty(*TheContext)});
+            return Builder->CreateInsertValue(llvm::ConstantStruct::get(stype, {llvm::PoisonValue::get(type), llvm::ConstantInt::getTrue(llvm::Type::getInt1Ty(*TheContext))}), val, {0});
+        }
+    }
+
+    if (to.isOptional() && from.isOptional() && *from.getOptional().inner == BabelType::Indeterminate()) {
+        if ((*to.getOptional().inner).isPointer()) {
+            return llvm::ConstantPointerNull::get(llvm::PointerType::get(*TheContext, 0));
+        } else {
+            llvm::Type* type = resolveLLVMType(*to.getOptional().inner);
+            llvm::StructType* stype = llvm::StructType::get(*TheContext, {type, llvm::Type::getInt1Ty(*TheContext)});
+            return llvm::ConstantStruct::get(stype, {llvm::PoisonValue::get(type), llvm::ConstantInt::getFalse(llvm::Type::getInt1Ty(*TheContext))});
+        }
+    }
 
     if (isBabelInteger(from) && isBabelInteger(to)) {
         return Builder->CreateSExtOrBitCast(val, resolveLLVMType(to));
