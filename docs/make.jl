@@ -56,9 +56,9 @@ end
 
 # single source of truth used in Julia and JS assets (hence the semicolon)
 const SUPPORTED_LANGS = ["en", "de"];
-lines = readlines("src/assets/js/langswap.js")
+lines = readlines(joinpath(@__DIR__, "src/assets/js/langswap.js"))
 lines[1] = readlines(@__FILE__)[(@__LINE__) - 2]
-write("src/assets/js/langswap.js", join(lines, "\n"))
+write(joinpath(@__DIR__, "src/assets/js/langswap.js"), join(lines, "\n"))
 
 # Ensure en is last (important for pdf runs)
 push!(SUPPORTED_LANGS, popfirst!(SUPPORTED_LANGS))
