@@ -14,8 +14,7 @@ end
 
 # Forward level checks and min_enabled_level to the parent logger
 Logging.min_enabled_level(l::WarningInterceptor) = Logging.min_enabled_level(l.parent)
-Logging.shouldlog(l::WarningInterceptor, level, _module, group, id) = 
-    Logging.shouldlog(l.parent, level, _module, group, id)
+Logging.shouldlog(l::WarningInterceptor, level, _module, group, id) = Logging.shouldlog(l.parent, level, _module, group, id)
 
 # Intercept the log message
 function Logging.handle_message(l::WarningInterceptor, level, message, _module, group, id, file, line; kwargs...)
@@ -39,14 +38,14 @@ function Logging.handle_message(l::WarningInterceptor, level, message, _module, 
         pages = kwargs[Symbol("keys(doc.blueprint.pages)")]
         isempty(pages) && @goto passthrough
         
-        # only the en build will write the root landing page (build/index.html)
-        # all other translations write their pages in subdirs (e.g. build/de/)
-        # Documenter warns about the missing root landing page during those individual runs
+        # Only the en build will write the root landing page (build/index.html),
+        # all other translations write their pages in subdirs (e.g. build/de/).
+        # Documenter warns about the missing root landing page during those individual runs.
         any(lang -> all(startswith("$lang/"), pages), SUPPORTED_LANGS) && return
     elseif any(file -> message == "overwriting '$file'.", doc_default_assets)
-        # all language builds use the same output directory, but Documenter sees
-        # them as separate builds, so each generates the default assets
-        # later builds warn when those are already present and get overwritten.
+        # All language builds use the same output directory, but Documenter sees
+        # them as separate builds, so each generates the default assets.
+        # Later builds warn when those are already present and get overwritten.
         return
     end
 
@@ -92,12 +91,12 @@ function language_pages(fmt, lang)
         lang == "en" && return path
 
         translated = joinpath(lang, path)
-        translated_path = joinpath("src", translated)
+        translated_path = joinpath(@__DIR__, "src", translated)
 
         isfile(translated_path) && return translated
 
         # Create temporary English fallback
-        english_path = joinpath("src", path)
+        english_path = joinpath(@__DIR__, "src", path)
         mkpath(dirname(translated_path))
 
         warning = """
@@ -213,7 +212,7 @@ function render_html(ctx::HTMLWriter.HTMLContext, head, sidebar, navbar, article
 end
 
 if "noclean" ∉ ARGS
-    rm("build"; recursive = true, force = true)
+    rm(joinpath(@__DIR__, "build"); recursive = true, force = true)
 end
 
 for (fmt, lang) in Iterators.product(SUPPORTED_FORMATS, SUPPORTED_LANGS)
@@ -260,7 +259,11 @@ for (fmt, lang) in Iterators.product(SUPPORTED_FORMATS, SUPPORTED_LANGS)
         )
 
         if "pdf" == fmt && lang != "en"
-            mv("build/TheBabelProgrammingLanguage.pdf", "build/$lang/TheBabelProgrammingLanguage.pdf"; force = true)
+            mv(
+                joinpath(@__DIR__, "build/TheBabelProgrammingLanguage.pdf"),
+                joinpath(@__DIR__, "build/$lang/TheBabelProgrammingLanguage.pdf"),
+                ;force = true
+            )
         end
     finally
         foreach(file -> rm(file; force = true), TEMPORARY_FILES)

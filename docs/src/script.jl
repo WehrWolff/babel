@@ -1,6 +1,6 @@
 import Markdown
 
-const libconfig = !Sys.isapple() ? "../../build/libconfig.so" : "../../build/libconfig.dylib"
+const libconfig = joinpath(@__DIR__, !Sys.isapple() ? "../../build/libconfig.so" : "../../build/libconfig.dylib")
 
 const BABEL_VERSION_MAJOR = @ccall libconfig.expose_babel_version_major()::Cint
 const BABEL_VERSION_MINOR = @ccall libconfig.expose_babel_version_minor()::Cint
