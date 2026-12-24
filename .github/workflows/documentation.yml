@@ -19,7 +19,9 @@ jobs:
       contents: write
       pull-requests: read
       statuses: write
-    runs-on: ubuntu-latest
+    # ubuntu-24.04 instead of ubuntu-latest, because of ubuntu related latexminted bug since 26.04
+    # see: https://bugs.launchpad.net/bugs/2172549 or https://bugs.launchpad.net/bugs/2154292
+    runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v4
