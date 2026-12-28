@@ -238,9 +238,10 @@ end
 for lang in SUPPORTED_LANGS
     if "deploy" in ARGS
         deploydocs(
-            repo = "github.com/WehrWolff/wehrwolff.github.io.git",
+            repo = "github.com/WehrWolff/babel.git",
             devbranch = "main",
             target = "build/$lang",
+            deploy_repo = "github.com/WehrWolff/wehrwolff.github.io.git",
             dirname = lang != "en" ? "$lang/babel" : "babel",
             branch = "gh-pages",
             deploy_config = GitHubActions(),
