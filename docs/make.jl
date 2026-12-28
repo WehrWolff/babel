@@ -187,7 +187,7 @@ for (fmt, lang) in Iterators.product(SUPPORTED_FORMATS, SUPPORTED_LANGS)
                 sidebar_sitename = true,
                 warn_outdated = true,
                 inventory_version = "0.0",
-                footer = "Powered by [Documenter.jl](https://github.com/JuliaDocs/Documenter.jl) and the [Babel Programming Language](https://github.com/WehrWolff/babel).",
+                footer = "Powered by [Documenter.jl](https://github.com/JuliaDocs/Documenter.jl) and the [Babel Programming Language](https://github.com/WehrWolff/babel).\nThe content on this website is made available under the [Creative Commons Zero v1.0 Universal license](https://creativecommons.org/publicdomain/zero/1.0/).",
             )
         end
 
@@ -238,7 +238,7 @@ end
 for lang in SUPPORTED_LANGS
     if "deploy" in ARGS
         deploydocs(
-            repo = "github.com/WehrWolff/babel.git",
+            repo = "github.com/WehrWolff/wehrwolff.github.io.git",
             devbranch = "main",
             target = "build/$lang",
             dirname = lang != "en" ? "$lang/babel" : "babel",
